@@ -1,0 +1,30 @@
+[
+  {
+    "channel": "email",
+    "provider": "smtp",
+    "config": {
+      "host": "smtp.yourdomain.com",
+      "port": 587,
+      "user": "no-reply@yourdomain.com",
+      "pass": "SECRET",
+      "from": "No Reply <no-reply@yourdomain.com>",
+      "use_tls": true
+    }
+  },
+  {
+    "channel": "sms",
+    "provider": "twilio",
+    "config": {
+      "account_sid": "ACxxxx",
+      "auth_token": "xxxx",
+      "from": "+15550000000"
+    }
+  },
+  {
+    "channel": "push",
+    "provider": "fcm",
+    "config": {
+      "server_key": "AAAA-Your-FCM-Server-Key"
+    }
+  }
+]

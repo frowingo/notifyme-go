@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"math/rand"
 	"net/http"
 	"os"
 	"os/signal"
@@ -16,6 +19,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -106,12 +111,234 @@ var (
 		Name: "notifyme_jobs_attempts_total",
 		Help: "Total number of job handling attempts by result",
 	}, []string{"result"})
+
+	sendAttempts = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "notifyme_send_attempts_total",
+		Help: "Total number of send attempts by channel and result",
+	}, []string{"channel", "result"})
 )
+
+// ---- Provider config (PostgreSQL) ----
+// Table: provider_configs(channel TEXT, provider TEXT, is_active BOOL, config JSONB, updated_at TIMESTAMPTZ)
+// Example config JSON per provider:
+//  smtp: {"host":"smtp.example.com","port":587,"user":"u","pass":"p","from":"no-reply@example.com","use_tls":true}
+//  twilio: {"account_sid":"...","auth_token":"...","from":"+100000000"}
+//  fcm: {"server_key":"..."}
+
+type ProviderConfig struct {
+	Channel  string          `json:"channel"`
+	Provider string          `json:"provider"`
+	Config   json.RawMessage `json:"config"`
+}
+
+type SMTPConfig struct {
+	Host   string `json:"host"`
+	Port   int    `json:"port"`
+	User   string `json:"user"`
+	Pass   string `json:"pass"`
+	From   string `json:"from"`
+	UseTLS bool   `json:"use_tls"`
+}
+
+type TwilioConfig struct {
+	AccountSID string `json:"account_sid"`
+	AuthToken  string `json:"auth_token"`
+	From       string `json:"from"`
+}
+
+type FCMConfig struct {
+	ServerKey string `json:"server_key"`
+}
+
+var (
+	pgPool             *pgxpool.Pool
+	cfgMu              sync.RWMutex
+	cfgByCh            = map[qtypes.Channel]ProviderConfig{}
+	providerConfigPath = "provider_configs.json"
+)
+
+func loadProviderConfigsFromFile(path string) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var arr []ProviderConfig
+	if err := json.Unmarshal(b, &arr); err != nil {
+		return err
+	}
+	tmp := map[qtypes.Channel]ProviderConfig{}
+	for _, pc := range arr {
+		tmp[qtypes.Channel(pc.Channel)] = pc
+	}
+	cfgMu.Lock()
+	cfgByCh = tmp
+	cfgMu.Unlock()
+	return nil
+}
+
+func loadProviderConfigs(ctx context.Context, pool *pgxpool.Pool) error {
+	rows, err := pool.Query(ctx, `SELECT channel, provider, config FROM provider_configs WHERE is_active = true`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	tmp := map[qtypes.Channel]ProviderConfig{}
+	for rows.Next() {
+		var ch, prov string
+		var raw []byte
+		if err := rows.Scan(&ch, &prov, &raw); err != nil {
+			return err
+		}
+		tmp[qtypes.Channel(ch)] = ProviderConfig{Channel: ch, Provider: prov, Config: json.RawMessage(raw)}
+	}
+	if rows.Err() != nil {
+		return rows.Err()
+	}
+
+	cfgMu.Lock()
+	cfgByCh = tmp
+	cfgMu.Unlock()
+	return nil
+}
+
+// ---- DB migrations ----
+func runMigrations(ctx context.Context, pool *pgxpool.Pool) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS provider_configs (
+			id          bigserial PRIMARY KEY,
+			channel     text NOT NULL CHECK (channel IN ('email','sms','push')),
+			provider    text NOT NULL,
+			is_active   boolean NOT NULL DEFAULT true,
+			config      jsonb NOT NULL,
+			updated_at  timestamptz NOT NULL DEFAULT now()
+		);`,
+		// Her kanal için aynı anda yalnızca bir aktif konfig olsun (iş mantığı basitleşir)
+		`CREATE UNIQUE INDEX IF NOT EXISTS provider_configs_one_active_per_channel
+		 ON provider_configs(channel) WHERE is_active;`,
+	}
+
+	for _, s := range stmts {
+		if _, err := pool.Exec(ctx, s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ---- Sender interface & Mock Email sender ----
+type Sender interface {
+	Send(ctx context.Context, job qtypes.NotificationJob) error
+}
+
+type MockEmailSender struct {
+	// 0.0 - 1.0 arası failure oranı
+	failRate float64
+}
+
+func NewMockEmailSender(failRate float64) *MockEmailSender {
+	if failRate < 0 {
+		failRate = 0
+	}
+	if failRate > 1 {
+		failRate = 1
+	}
+	return &MockEmailSender{failRate: failRate}
+}
+
+func (m *MockEmailSender) Send(ctx context.Context, job qtypes.NotificationJob) error {
+	// Body özel tetikleyici: "__fail_send__" ise kesin hata
+	if job.Body == "__fail_send__" {
+		return fmt.Errorf("mock send failure (trigger)")
+	}
+	// Rasgele hata: failRate olasılıkla
+	if m.failRate > 0 {
+		if rand.Float64() < m.failRate {
+			return fmt.Errorf("mock send failure (random)")
+		}
+	}
+	// Gönderim gecikmesini taklit et (50-150ms)
+	delay := 50 + rand.Intn(100)
+	timer := time.NewTimer(time.Duration(delay) * time.Millisecond)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+	}
+	return nil
+}
+
+// ---- Stub SMS & Push senders ----
+// Mock SMS sender
+type MockSMSSender struct{ failRate float64 }
+
+func NewMockSMSSender(failRate float64) *MockSMSSender {
+	if failRate < 0 {
+		failRate = 0
+	}
+	if failRate > 1 {
+		failRate = 1
+	}
+	return &MockSMSSender{failRate: failRate}
+}
+func (m *MockSMSSender) Send(ctx context.Context, job qtypes.NotificationJob) error {
+	if job.Body == "__fail_send__" {
+		return fmt.Errorf("mock sms failure (trigger)")
+	}
+	if m.failRate > 0 && rand.Float64() < m.failRate {
+		return fmt.Errorf("mock sms failure (random)")
+	}
+	delay := 40 + rand.Intn(120)
+	t := time.NewTimer(time.Duration(delay) * time.Millisecond)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+	}
+	return nil
+}
+
+// Mock Push sender
+type MockPushSender struct{ failRate float64 }
+
+func NewMockPushSender(failRate float64) *MockPushSender {
+	if failRate < 0 {
+		failRate = 0
+	}
+	if failRate > 1 {
+		failRate = 1
+	}
+	return &MockPushSender{failRate: failRate}
+}
+func (m *MockPushSender) Send(ctx context.Context, job qtypes.NotificationJob) error {
+	if job.Body == "__fail_send__" {
+		return fmt.Errorf("mock push failure (trigger)")
+	}
+	if m.failRate > 0 && rand.Float64() < m.failRate {
+		return fmt.Errorf("mock push failure (random)")
+	}
+	delay := 30 + rand.Intn(100)
+	t := time.NewTimer(time.Duration(delay) * time.Millisecond)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+	}
+	return nil
+}
 
 func main() {
 	r := gin.Default()
+	appCtx, appCancel := context.WithCancel(context.Background())
 	prometheus.MustRegister(jobsQueued, jobsProcessed, jobDuration, jobsInFlight, jobsAttempts)
 	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
+
+	queueKey := "notify:q"
+
+	prometheus.MustRegister(sendAttempts)
+
+	// Mock sender factory (kanal bazlı fail rate)
+	// Removed old factory block here
 
 	// --- Redis (idempotency için)
 	redisAddr := os.Getenv("REDIS_ADDR")
@@ -124,6 +351,70 @@ func main() {
 		rdb = nil
 	} else {
 		log.Printf("redis connected: %s", redisAddr)
+	}
+
+	// --- Provider configs (from JSON file in project root)
+	if err := loadProviderConfigsFromFile(providerConfigPath); err != nil {
+		log.Printf("provider configs load error: %v", err)
+	} else {
+		log.Printf("provider configs loaded from %s", providerConfigPath)
+	}
+
+	// Sender factory (DB > env > mock)
+	getSender := func(ch qtypes.Channel) Sender {
+		// 1) PostgreSQL'ü dene
+		cfgMu.RLock()
+		pc, ok := cfgByCh[ch]
+		cfgMu.RUnlock()
+		if ok {
+			switch strings.ToLower(pc.Provider) {
+			case "smtp":
+				// TODO: gerçek SMTP sender (şimdilik mock’a düş)
+				var sc SMTPConfig
+				_ = json.Unmarshal(pc.Config, &sc)
+				// Geçici: mock ama 0 hata oranıyla
+				return NewMockEmailSender(0.0)
+			case "twilio":
+				var tc TwilioConfig
+				_ = json.Unmarshal(pc.Config, &tc)
+				return NewMockSMSSender(0.0)
+			case "fcm":
+				var fc FCMConfig
+				_ = json.Unmarshal(pc.Config, &fc)
+				return NewMockPushSender(0.0)
+			}
+		}
+
+		// 2) ENV fail rate ile mock’a düş
+		emailFR := 0.0
+		if v := os.Getenv("EMAIL_FAIL_RATE"); v != "" {
+			if f, err := strconv.ParseFloat(v, 64); err == nil {
+				emailFR = f
+			}
+		}
+		smsFR := 0.0
+		if v := os.Getenv("SMS_FAIL_RATE"); v != "" {
+			if f, err := strconv.ParseFloat(v, 64); err == nil {
+				smsFR = f
+			}
+		}
+		pushFR := 0.0
+		if v := os.Getenv("PUSH_FAIL_RATE"); v != "" {
+			if f, err := strconv.ParseFloat(v, 64); err == nil {
+				pushFR = f
+			}
+		}
+
+		switch ch {
+		case qtypes.Email:
+			return NewMockEmailSender(emailFR)
+		case qtypes.SMS:
+			return NewMockSMSSender(smsFR)
+		case qtypes.Push:
+			return NewMockPushSender(pushFR)
+		default:
+			return nil
+		}
 	}
 
 	// --- Bağımlılıklar: kuyruk & worker pool
@@ -198,9 +489,22 @@ func main() {
 			UpdatedAt: time.Now(),
 		}
 
-		if ok := q.Enqueue(job); !ok {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "queue full or closed"})
-			return
+		// Enqueue: Redis LIST (LPUSH) öncelikli, yoksa in-memory kuyruğa düş
+		if rdb != nil {
+			b, err := json.Marshal(job)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "marshal failed"})
+				return
+			}
+			if err := rdb.LPush(c.Request.Context(), queueKey, b).Err(); err != nil {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "redis enqueue failed"})
+				return
+			}
+		} else {
+			if ok := q.Enqueue(job); !ok {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "queue full or closed"})
+				return
+			}
 		}
 
 		// Idempotency-Key varsa kaydet (TTL ile) — Redis öncelikli
@@ -233,39 +537,96 @@ func main() {
 	}
 
 	// --- Dispatcher: Kuyruktan al, worker'lara ver
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx := appCtx
 	startIdemJanitor(ctx)
 	go func() {
 		for {
-			job, ok := q.Dequeue()
-			if !ok {
-				// kuyruk kapandı ve boş: çık
-				return
-			}
-			j := job
-			// İş mantığı: şimdilik dummy; e-posta/sms entegrasyonları sonra
-			wp.Submit(ctx, worker.FuncJob(func(c context.Context) error {
-				start := time.Now()
-				jobsInFlight.Inc()
-				log.Printf("processing job=%s channel=%s to=%s", j.ID, j.Channel, j.To)
-				// Simülasyon: işleme süresi
-				time.Sleep(300 * time.Millisecond)
-
-				// Failure injection: body == "__fail__" ise hata döndür (retry tetikler)
-				if j.Body == "__fail__" {
-					jobsAttempts.WithLabelValues("error").Inc()
-					jobsInFlight.Dec()
-					return fmt.Errorf("simulated failure")
+			if rdb != nil {
+				// Redis BRPOP ile bloklu tüketim (5s timeout, context iptali ile çıkış)
+				res, err := rdb.BRPop(ctx, 5*time.Second, queueKey).Result()
+				if err == redis.Nil {
+					continue
 				}
+				if err != nil {
+					if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+						return
+					}
+					log.Printf("redis BRPOP error: %v", err)
+					continue
+				}
+				// BRPOP dönüşü: [key, value]
+				if len(res) != 2 {
+					continue
+				}
+				var job qtypes.NotificationJob
+				if err := json.Unmarshal([]byte(res[1]), &job); err != nil {
+					log.Printf("unmarshal job error: %v", err)
+					jobsAttempts.WithLabelValues("error").Inc()
+					continue
+				}
+				j := job
+				wp.Submit(ctx, worker.FuncJob(func(c context.Context) error {
+					start := time.Now()
+					jobsInFlight.Inc()
+					log.Printf("processing job=%s channel=%s to=%s", j.ID, j.Channel, j.To)
+					// Gönderim
+					s := getSender(j.Channel)
+					if s == nil {
+						jobsAttempts.WithLabelValues("error").Inc()
+						jobsInFlight.Dec()
+						return fmt.Errorf("no sender for channel: %s", j.Channel)
+					}
+					if err := s.Send(c, j); err != nil {
+						sendAttempts.WithLabelValues(string(j.Channel), "error").Inc()
+						jobsAttempts.WithLabelValues("error").Inc()
+						jobsInFlight.Dec()
+						return err
+					}
 
-				// success path
-				jobDuration.Observe(time.Since(start).Seconds())
-				jobsAttempts.WithLabelValues("ok").Inc()
-				jobsProcessed.WithLabelValues("ok").Inc()
-				log.Printf("done job=%s took=%s", j.ID, time.Since(start))
-				jobsInFlight.Dec()
-				return nil
-			}))
+					// success path
+					jobDuration.Observe(time.Since(start).Seconds())
+					sendAttempts.WithLabelValues(string(j.Channel), "ok").Inc()
+					jobsAttempts.WithLabelValues("ok").Inc()
+					jobsProcessed.WithLabelValues("ok").Inc()
+					log.Printf("done job=%s took=%s", j.ID, time.Since(start))
+					jobsInFlight.Dec()
+					return nil
+				}))
+			} else {
+				// In-memory fallback tüketim
+				job, ok := q.Dequeue()
+				if !ok {
+					return
+				}
+				j := job
+				wp.Submit(ctx, worker.FuncJob(func(c context.Context) error {
+					start := time.Now()
+					jobsInFlight.Inc()
+					log.Printf("processing job=%s channel=%s to=%s", j.ID, j.Channel, j.To)
+					// Gönderim
+					s := getSender(j.Channel)
+					if s == nil {
+						jobsAttempts.WithLabelValues("error").Inc()
+						jobsInFlight.Dec()
+						return fmt.Errorf("no sender for channel: %s", j.Channel)
+					}
+					if err := s.Send(c, j); err != nil {
+						sendAttempts.WithLabelValues(string(j.Channel), "error").Inc()
+						jobsAttempts.WithLabelValues("error").Inc()
+						jobsInFlight.Dec()
+						return err
+					}
+
+					// success path
+					jobDuration.Observe(time.Since(start).Seconds())
+					sendAttempts.WithLabelValues(string(j.Channel), "ok").Inc()
+					jobsAttempts.WithLabelValues("ok").Inc()
+					jobsProcessed.WithLabelValues("ok").Inc()
+					log.Printf("done job=%s took=%s", j.ID, time.Since(start))
+					jobsInFlight.Dec()
+					return nil
+				}))
+			}
 		}
 	}()
 
@@ -286,7 +647,7 @@ func main() {
 	defer shCancel()
 
 	_ = srv.Shutdown(shCtx) // HTTP'yi nazikçe kapat
-	cancel()                // worker'lara iptal işareti
+	appCancel()             // worker'lara iptal işareti
 	q.Close()               // Dequeue bekleyenleri uyandır ve bitir
 	wp.Stop()               // Aktif işlerin bitmesini bekle
 }
